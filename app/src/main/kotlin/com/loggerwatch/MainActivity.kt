@@ -2,6 +2,7 @@ package com.loggerwatch
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -116,10 +117,14 @@ fun PassiveLoggerScreen() {
             Button(
                     onClick = {
                         val needed =
-                                arrayOf(
-                                        Manifest.permission.BODY_SENSORS,
-                                        Manifest.permission.ACTIVITY_RECOGNITION
-                                )
+                                buildList {
+                                            add(Manifest.permission.BODY_SENSORS)
+                                            add(Manifest.permission.ACTIVITY_RECOGNITION)
+                                            if (Build.VERSION.SDK_INT >= 34) {
+                                                add("android.permission.health.READ_HEART_RATE")
+                                            }
+                                        }
+                                        .toTypedArray()
                         val hasAll =
                                 needed.all {
                                     ContextCompat.checkSelfPermission(context, it) ==
@@ -146,6 +151,30 @@ fun PassiveLoggerScreen() {
                         }
                     }
             ) { Text("Stop") }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            CompactButton(
+                    onClick = {
+                        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                        if (!pm.isPowerSaveMode) {
+                            context.startForegroundService(
+                                    Intent(context, ActiveSleepService::class.java)
+                            )
+                            statusText = "Active Test Running"
+                        } else {
+                            context.getSharedPreferences(
+                                            "passive_sleep_prefs",
+                                            Context.MODE_PRIVATE
+                                    )
+                                    .edit()
+                                    .putString("last_sleep_state", "ASLEEP")
+                                    .apply()
+                            SleepHrReceiver.scheduleNext(context, delayMs = 2_000L)
+                            statusText = "Economy Test in 2s"
+                        }
+                    }
+            ) { Text("Test Now") }
         }
     }
 }

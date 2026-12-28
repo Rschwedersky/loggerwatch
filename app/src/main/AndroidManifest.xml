@@ -11,7 +11,8 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
-
+    <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
+    <uses-permission android:name="android.permission.health.READ_HEART_RATE_IN_BACKGROUND" />
 
     <application
         android:allowBackup="true"
@@ -37,14 +38,15 @@
             </intent-filter>
         </activity>
 
-         <service
-            android:name=".PassiveSleepService"
-            android:exported="true"
-            android:permission="com.google.android.wearable.healthservices.permission.PASSIVE_DATA_BINDING">
-            <intent-filter>
-                <action android:name="androidx.health.services.client.PASSIVE_DATA_BINDING" />
-            </intent-filter>
-        </service>
+                 <service
+                    android:name=".SleepStateService"
+                    android:exported="true"
+                    android:permission="com.google.android.wearable.healthservices.permission.PASSIVE_DATA_BINDING">
+                    <intent-filter>
+                        <action android:name="androidx.health.services.client.PASSIVE_DATA_BINDING" />
+                    </intent-filter>
+                </service>
+
 
         <!-- Active foreground sensor recorder (runs only when ASLEEP and NOT in ECONOMY mode) -->
         <service

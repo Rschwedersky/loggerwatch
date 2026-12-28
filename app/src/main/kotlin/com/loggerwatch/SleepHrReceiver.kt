@@ -10,18 +10,15 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.PowerManager
-import androidx.health.services.client.HealthServices
-import androidx.health.services.client.MeasureCallback
-import androidx.health.services.client.data.Availability
-import androidx.health.services.client.data.DataPointContainer
-import androidx.health.services.client.data.DataType
-import androidx.health.services.client.data.DeltaDataType
 import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 
 class SleepHrReceiver : BroadcastReceiver() {
@@ -38,53 +35,88 @@ class SleepHrReceiver : BroadcastReceiver() {
         wakeLock.acquire(25_000L)
 
         CoroutineScope(Dispatchers.IO).launch {
+            val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
             val mode = if (pm.isPowerSaveMode) "ECONOMY" else "NORMAL"
             val rows = mutableListOf<String>()
 
-            // 1. Read hardware step counter delta + brief wrist movement check
-            val sensorMetrics = readHardwareSensors(context, prefs)
-            val now = Instant.now()
-            sensorMetrics.forEach { (metric, value) ->
-                rows.add("$now,${now.toEpochMilli()},$mode,ASLEEP,$metric,$value")
-            }
+            var totalSteps: Float? = null
+            var validBpm: Float? = null
+            val accelMagnitudes = mutableListOf<Double>()
 
-            // 2. Measure Heart Rate via Health Services MeasureClient
-            val measureClient = HealthServices.getClient(context).measureClient
-            var hrCaptured = false
-
-            val callback =
-                    object : MeasureCallback {
-                        override fun onAvailabilityChanged(
-                                dataType: DeltaDataType<*, *>,
-                                availability: Availability
-                        ) {}
-
-                        override fun onDataReceived(data: DataPointContainer) {
-                            if (hrCaptured) return
-                            val bpm =
-                                    data.getData(DataType.HEART_RATE_BPM).lastOrNull()?.value
-                                            ?: return
-                            hrCaptured = true
-
-                            val hrTime = Instant.now()
-                            rows.add(
-                                    "$hrTime,${hrTime.toEpochMilli()},$mode,ASLEEP,HEART_RATE,$bpm"
-                            )
+            val listener =
+                    object : SensorEventListener {
+                        override fun onSensorChanged(event: SensorEvent) {
+                            when (event.sensor.type) {
+                                Sensor.TYPE_STEP_COUNTER -> {
+                                    if (totalSteps == null) totalSteps = event.values[0]
+                                }
+                                Sensor.TYPE_ACCELEROMETER -> {
+                                    val x = event.values[0].toDouble()
+                                    val y = event.values[1].toDouble()
+                                    val z = event.values[2].toDouble()
+                                    accelMagnitudes.add(sqrt(x * x + y * y + z * z))
+                                }
+                                Sensor.TYPE_HEART_RATE -> {
+                                    val bpm = event.values.firstOrNull() ?: 0f
+                                    // Ignore initial 0.0 / low-accuracy warm-up values until PPG
+                                    // locks
+                                    if (bpm > 30f &&
+                                                    event.accuracy >=
+                                                            SensorManager.SENSOR_STATUS_ACCURACY_LOW
+                                    ) {
+                                        validBpm = bpm
+                                    }
+                                }
+                            }
                         }
+                        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
                     }
 
             try {
-                measureClient.registerMeasureCallback(DataType.HEART_RATE_BPM, callback)
-                val deadline = System.currentTimeMillis() + 20_000L
-                while (!hrCaptured && System.currentTimeMillis() < deadline) {
+                sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let {
+                    sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_NORMAL)
+                }
+                sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                    sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_NORMAL)
+                }
+                sm.getDefaultSensor(Sensor.TYPE_HEART_RATE)?.let {
+                    sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_NORMAL)
+                }
+
+                // Wait at least 2s for accel/steps, and up to 18s for TYPE_HEART_RATE to lock
+                val deadline = System.currentTimeMillis() + 18_000L
+                delay(2_000L)
+                while (validBpm == null && System.currentTimeMillis() < deadline) {
                     delay(500L)
                 }
-            } catch (_: Exception) {} finally {
-                try {
-                    measureClient
-                            .unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, callback)
-                            .await()
-                } catch (_: Exception) {}
+            } finally {
+                sm.unregisterListener(listener)
+
+                val now = Instant.now()
+                val localIso =
+                        ZonedDateTime.ofInstant(now, ZoneId.systemDefault())
+                                .truncatedTo(ChronoUnit.MILLIS)
+                                .toOffsetDateTime()
+                                .toString()
+                val epoch = now.toEpochMilli()
+
+                totalSteps?.let { current ->
+                    val prev = prefs.getFloat("last_step_counter", -1f)
+                    prefs.edit().putFloat("last_step_counter", current).apply()
+                    val delta =
+                            if (prev >= 0f && current >= prev) (current - prev).toDouble() else 0.0
+                    rows.add("$localIso,$epoch,$mode,ASLEEP,STEPS_DELTA,$delta")
+                }
+
+                if (accelMagnitudes.size >= 2) {
+                    val mean = accelMagnitudes.average()
+                    val std = sqrt(accelMagnitudes.map { (it - mean) * (it - mean) }.average())
+                    rows.add(
+                            "$localIso,$epoch,$mode,ASLEEP,MOVEMENT_STD,${String.format(Locale.US, "%.4f", std)}"
+                    )
+                }
+
+                validBpm?.let { bpm -> rows.add("$localIso,$epoch,$mode,ASLEEP,HEART_RATE,$bpm") }
 
                 if (rows.isNotEmpty()) {
                     PassiveSleepService.appendCsv(context, rows)
@@ -95,74 +127,15 @@ class SleepHrReceiver : BroadcastReceiver() {
         }
     }
 
-    private suspend fun readHardwareSensors(
-            context: Context,
-            prefs: android.content.SharedPreferences
-    ): List<Pair<String, Double>> {
-        val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val results = mutableListOf<Pair<String, Double>>()
-
-        var totalSteps: Float? = null
-        val accelMagnitudes = mutableListOf<Double>()
-
-        val listener =
-                object : SensorEventListener {
-                    override fun onSensorChanged(event: SensorEvent) {
-                        when (event.sensor.type) {
-                            Sensor.TYPE_STEP_COUNTER -> {
-                                if (totalSteps == null) totalSteps = event.values[0]
-                            }
-                            Sensor.TYPE_ACCELEROMETER -> {
-                                val x = event.values[0].toDouble()
-                                val y = event.values[1].toDouble()
-                                val z = event.values[2].toDouble()
-                                accelMagnitudes.add(sqrt(x * x + y * y + z * z))
-                            }
-                        }
-                    }
-                    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-                }
-
-        val stepSensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
-        val accelSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-
-        if (stepSensor != null)
-                sm.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
-        if (accelSensor != null)
-                sm.registerListener(listener, accelSensor, SensorManager.SENSOR_DELAY_NORMAL)
-
-        // Sample for 2 seconds to capture step counter event & wrist micro-movements
-        delay(2_000L)
-        sm.unregisterListener(listener)
-
-        totalSteps?.let { current ->
-            val prev = prefs.getFloat("last_step_counter", -1f)
-            prefs.edit().putFloat("last_step_counter", current).apply()
-            val delta = if (prev >= 0f && current >= prev) (current - prev).toDouble() else 0.0
-            results.add("STEPS_DELTA" to delta)
-        }
-
-        if (accelMagnitudes.size >= 2) {
-            val mean = accelMagnitudes.average()
-            val stdDev = sqrt(accelMagnitudes.map { (it - mean) * (it - mean) }.average())
-            results.add(
-                    "MOVEMENT_STD" to String.format(java.util.Locale.US, "%.4f", stdDev).toDouble()
-            )
-        }
-
-        return results
-    }
-
     companion object {
-        private const val INTERVAL_MS = 5 * 60 * 1000L // 5 minutes
+        private const val INTERVAL_MS = 5 * 60 * 1000L
 
         fun scheduleNext(context: Context, delayMs: Long = INTERVAL_MS) {
             val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val pi = pendingIntent(context)
             am.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     System.currentTimeMillis() + delayMs,
-                    pi
+                    pendingIntent(context)
             )
         }
 
